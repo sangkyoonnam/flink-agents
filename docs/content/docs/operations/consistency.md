@@ -194,6 +194,72 @@ To match saved records to the correct work, replay must preserve the following:
   stored Events, Memory updates, and durable call outcomes, since recovery may
   replay them without running the code that produced them.
 
+### When saved records cannot be reused
+
+Restore can sometimes tell that the Action State Store cannot supply the records
+a checkpoint or savepoint needs:
+
+- The Kafka topic was recreated or replaced, or the topic or Fluss table has a
+  different partition or bucket count.
+- Retention or checkpoint-aligned cleanup deleted records the checkpoint or
+  savepoint needs.
+- A saved record cannot be read, for example after an upgrade changed a class
+  stored in a Memory update.
+
+`action-state-store.reuse-mode` decides what happens then:
+
+- `STRICT` (default): the restore fails with an error that names the setting, so
+  completed work never runs again for lack of its records. Restoring the same
+  checkpoint or savepoint again fails the same way until you take one of the
+  steps below.
+- `BEST_EFFORT`: each subtask that hits the problem logs a warning, ignores its
+  stored records, and continues. Actions that had not finished when the
+  checkpoint or savepoint was taken run again, along with the work they had
+  started, such as sub-agent Actions and durable calls that had already
+  completed, so their side effects may repeat. If the job fails
+  again before the next completed checkpoint, restoring the same checkpoint or
+  savepoint repeats them again.
+
+After a `STRICT` failure, check the cause in the error first. If the records
+still exist, for example the job points at the wrong topic or table, or a new
+version cannot read them, fix that or roll back and restore again; no completed
+work runs again. Otherwise restore the same checkpoint or savepoint once with
+`action-state-store.reuse-mode: BEST_EFFORT`. Once a checkpoint has completed
+after that restore, return to `STRICT` the next time you redeploy.
+
+With [checkpoint-aligned Kafka cleanup](#checkpoint-aligned-kafka-cleanup), a
+recreated topic or a changed partition count also leaves the cleanup control
+topic describing the old topic, so restores from checkpoints taken afterwards
+fail in both modes. Remove
+`action-state-store.kafka.cleanup-control-topic` before restoring, and set cleanup
+up again with a new control topic.
+
+Other store failures, such as a timeout or a missing permission, fail the restore
+in both modes, because they do not show whether the records are usable. The
+setting covers only problems found while restore loads the stored records. A
+saved durable call result that cannot be read later, when its Action runs again,
+is not covered.
+
+### Upgrading a job
+
+To deploy a new version of the job or of Flink Agents, stop the job with a
+savepoint and start the new version from it:
+
+```bash
+flink stop --savepointPath <savepoint-dir> <job-id>
+```
+
+Do not add `--drain`. It waits for every in-flight Action to finish and advances
+event time to the end before stopping, which is meant for ending a job.
+
+Keep the [operator UID]({{< ref "docs/development/integrate_with_flink#stable-operator-uid" >}})
+and the Action State Store topic or table, so the new version finds the saved
+records. Saved Memory updates, `OutputEvent.output` values and
+`ChatResponseEvent.structured_output` values are only guaranteed to be readable
+by the code and Flink version that wrote them. If the new version cannot read
+one, the restore fails under `STRICT`; roll back to the previous version, or
+restore once with `BEST_EFFORT` as described above.
+
 ### Known limitations
 
 #### Shared Memory ordering
@@ -257,7 +323,7 @@ based on the recovery history you need to retain:
 | --- | --- | --- | --- |
 | No tombstones (default) | With `action-state-store.kafka.tombstone-enabled=false`, completed work is removed from the in-memory cache, while its Kafka records remain. | Kafka storage growth is acceptable and you need to retain older recovery points. | Cache cleanup alone does not invalidate older recovery points. Kafka retention or manual deletion can still remove required data. |
 | Per-key tombstones | The store automatically writes deletion markers for execution records covered by each completed checkpoint. Kafka can reclaim those records through background compaction. | The job only needs the latest completed checkpoint, or repeating affected Actions is acceptable. | The triggering checkpoint remains usable. Restoring an earlier checkpoint or savepoint may repeat completed Actions. |
-| Checkpoint-aligned cleanup | An administrator selects the oldest recovery point to retain. The tool records a cleanup boundary in a separate control topic, then deletes older Kafka data no longer needed by the selected recovery point. | You need to retain a selected checkpoint or savepoint while reclaiming space from older recovery data. | The selected point remains usable. With the control topic configured, recovery points requiring data below the boundary are rejected. |
+| Checkpoint-aligned cleanup | An administrator selects the oldest recovery point to retain. The tool records a cleanup boundary in a separate control topic, then deletes older Kafka data no longer needed by the selected recovery point. | You need to retain a selected checkpoint or savepoint while reclaiming space from older recovery data. | The selected point remains usable. With the control topic configured, recovery points requiring data below the boundary fail to restore under the default `STRICT` reuse mode. |
 
 Per-key tombstones and checkpoint-aligned cleanup cannot be enabled together.
 A committed cleanup boundary takes effect even if physical deletion has not

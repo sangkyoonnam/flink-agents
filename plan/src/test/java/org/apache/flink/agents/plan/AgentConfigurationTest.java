@@ -21,6 +21,8 @@ package org.apache.flink.agents.plan;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.flink.agents.api.agents.AgentExecutionOptions;
 import org.apache.flink.agents.api.agents.AgentExecutionOptions.ConditionEvaluationFailureStrategy;
+import org.apache.flink.agents.api.configuration.ActionStateStoreOptions;
+import org.apache.flink.agents.api.configuration.ActionStateStoreOptions.ActionStateReuseMode;
 import org.apache.flink.agents.api.configuration.AllowedValues;
 import org.apache.flink.agents.api.configuration.ConfigOption;
 import org.apache.flink.agents.api.configuration.DurationUtils;
@@ -247,6 +249,18 @@ public class AgentConfigurationTest {
 
         AgentConfiguration config = new AgentConfiguration(Map.of(option.getKey(), "FAIL"));
         assertEquals(ConditionEvaluationFailureStrategy.FAIL, config.get(option));
+    }
+
+    @Test
+    void actionStateReuseModeContract() {
+        ConfigOption<ActionStateReuseMode> option = ActionStateStoreOptions.REUSE_MODE;
+
+        assertEquals("action-state-store.reuse-mode", option.getKey());
+        assertEquals(ActionStateReuseMode.class, option.getType());
+        assertEquals(ActionStateReuseMode.STRICT, option.getDefaultValue());
+
+        AgentConfiguration config = new AgentConfiguration(Map.of(option.getKey(), "BEST_EFFORT"));
+        assertEquals(ActionStateReuseMode.BEST_EFFORT, config.get(option));
     }
 
     @Test

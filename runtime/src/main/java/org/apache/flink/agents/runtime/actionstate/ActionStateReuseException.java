@@ -18,9 +18,10 @@
 package org.apache.flink.agents.runtime.actionstate;
 
 /**
- * Thrown by {@link ActionStateStore#rebuildState(java.util.List)} when the stored records are known
- * to be unusable: the recovery marker doesn't match the backend, the records it needs are gone, or
- * a record can't be read by this build. The store discards any state it rebuilt before throwing.
+ * Reports that stored Action state is known to be unusable: the recovery marker doesn't match the
+ * backend, the records it needs are gone, or a record can't be read by this build. A store throws
+ * it from {@link ActionStateStore#rebuildState(java.util.List)} after discarding any state it
+ * rebuilt, and under {@code STRICT} restore wraps it in one whose message names the reuse mode.
  *
  * <p>Failures that don't show whether the records are usable, such as a timeout or a missing
  * permission, are not reported with this exception and fail the job in every reuse mode.

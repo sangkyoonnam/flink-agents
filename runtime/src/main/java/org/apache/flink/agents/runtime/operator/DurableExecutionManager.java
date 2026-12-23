@@ -19,6 +19,7 @@ package org.apache.flink.agents.runtime.operator;
 
 import org.apache.flink.agents.api.Event;
 import org.apache.flink.agents.api.OutputEvent;
+import org.apache.flink.agents.api.configuration.ActionStateStoreOptions.ActionStateReuseMode;
 import org.apache.flink.agents.api.context.MemoryUpdate;
 import org.apache.flink.agents.plan.AgentConfiguration;
 import org.apache.flink.agents.plan.actions.Action;
@@ -26,6 +27,7 @@ import org.apache.flink.agents.plan.exceptions.UncapturableException;
 import org.apache.flink.agents.plan.utils.CancellationUtils;
 import org.apache.flink.agents.runtime.actionstate.ActionState;
 import org.apache.flink.agents.runtime.actionstate.ActionStateKeyEncoder;
+import org.apache.flink.agents.runtime.actionstate.ActionStateReuseException;
 import org.apache.flink.agents.runtime.actionstate.ActionStateStore;
 import org.apache.flink.agents.runtime.actionstate.FlussActionStateStore;
 import org.apache.flink.agents.runtime.actionstate.KafkaActionStateStore;
@@ -56,6 +58,7 @@ import java.util.Map;
 import java.util.function.IntPredicate;
 
 import static org.apache.flink.agents.api.configuration.ActionStateStoreOptions.BACKEND;
+import static org.apache.flink.agents.api.configuration.ActionStateStoreOptions.REUSE_MODE;
 import static org.apache.flink.agents.runtime.actionstate.ActionStateStore.BackendType.FLUSS;
 import static org.apache.flink.agents.runtime.actionstate.ActionStateStore.BackendType.KAFKA;
 
@@ -93,6 +96,7 @@ class DurableExecutionManager implements ActionStatePersister, AutoCloseable {
             "lastCompletedSequenceNumber";
 
     private ActionStateStore actionStateStore;
+    private ActionStateReuseMode reuseMode = REUSE_MODE.getDefaultValue();
     private transient ListState<Object> recoveryMarkerOpState;
     private transient ValueState<Long> lastCompletedSequenceNumberKState;
     private final Map<Long, Map<Object, Long>> checkpointIdToSeqNums;
@@ -116,9 +120,9 @@ class DurableExecutionManager implements ActionStatePersister, AutoCloseable {
      * pre-injected.
      *
      * <p>Without a pre-injected store, an unset backend disables durable execution and an unknown
-     * backend fails initialization.
+     * backend fails initialization. The reuse mode is read only when a store is in use.
      *
-     * @param config the agent configuration carrying the backend selection.
+     * @param config the agent configuration carrying the backend selection and reuse mode.
      * @param maxParallelism the operator maximum parallelism used for key-group assignment.
      * @param keySerializer the operator serializer that defines durable business-key identity.
      */
@@ -140,6 +144,9 @@ class DurableExecutionManager implements ActionStatePersister, AutoCloseable {
                 throw new IllegalArgumentException(
                         BACKEND.getKey() + ": expected kafka or fluss, got " + backend);
             }
+        }
+        if (actionStateStore != null) {
+            reuseMode = config.get(REUSE_MODE);
         }
     }
 
@@ -204,6 +211,11 @@ class DurableExecutionManager implements ActionStatePersister, AutoCloseable {
      * ownershipFilter} restricts the rebuilt cache to key-groups owned by the current subtask; it
      * is installed on the store just before {@link #rebuildState(List)}.
      *
+     * <p>When the store reports that its records can't be reused, {@link
+     * ActionStateReuseMode#STRICT} fails the restore and {@link ActionStateReuseMode#BEST_EFFORT}
+     * logs a warning and continues without the stored records, so the affected Actions run again.
+     * Any other store failure propagates in both modes.
+     *
      * @param operatorStateBackend the operator state backend used to obtain the recovery-marker
      *     union-list state.
      * @param ownershipFilter predicate accepting only the key-groups owned by the current subtask;
@@ -222,7 +234,28 @@ class DurableExecutionManager implements ActionStatePersister, AutoCloseable {
             }
             LOG.info("Rebuilding action state from {} recovery markers", markers.size());
             actionStateStore.setOwnershipFilter(ownershipFilter);
-            actionStateStore.rebuildState(markers);
+            try {
+                actionStateStore.rebuildState(markers);
+            } catch (ActionStateReuseException e) {
+                if (reuseMode != ActionStateReuseMode.BEST_EFFORT) {
+                    throw new ActionStateReuseException(
+                            String.format(
+                                    "Restore failed because the stored Action state can't be reused and %s is %s. "
+                                            + "If the records still exist, for example the configured topic or table is wrong or this build can't read them, fix the configuration or roll back the build and restore again. "
+                                            + "Otherwise restore the same checkpoint or savepoint once with %s set to %s; "
+                                            + "Actions whose records are lost run again and may repeat their side effects.",
+                                    REUSE_MODE.getKey(),
+                                    reuseMode,
+                                    REUSE_MODE.getKey(),
+                                    ActionStateReuseMode.BEST_EFFORT),
+                            e);
+                }
+                LOG.warn(
+                        "The stored Action state can't be reused. Because {} is {}, the stored records are ignored and the affected Actions run again, which may repeat their side effects.",
+                        REUSE_MODE.getKey(),
+                        reuseMode,
+                        e);
+            }
         }
     }
 

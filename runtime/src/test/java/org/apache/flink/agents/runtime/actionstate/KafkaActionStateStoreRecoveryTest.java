@@ -22,6 +22,7 @@ import org.apache.flink.agents.api.Event;
 import org.apache.flink.agents.api.InputEvent;
 import org.apache.flink.agents.api.OutputEvent;
 import org.apache.flink.agents.api.agents.AgentExecutionOptions;
+import org.apache.flink.agents.api.configuration.ActionStateStoreOptions.ActionStateReuseMode;
 import org.apache.flink.agents.api.context.DurableCallable;
 import org.apache.flink.agents.api.context.RunnerContext;
 import org.apache.flink.agents.plan.AgentConfiguration;
@@ -45,6 +46,8 @@ import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
@@ -60,6 +63,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.apache.flink.agents.api.configuration.ActionStateStoreOptions.KAFKA_BOOTSTRAP_SERVERS;
 import static org.apache.flink.agents.api.configuration.ActionStateStoreOptions.KAFKA_NUM_PARTITIONS;
 import static org.apache.flink.agents.api.configuration.ActionStateStoreOptions.KAFKA_TOPIC;
+import static org.apache.flink.agents.api.configuration.ActionStateStoreOptions.REUSE_MODE;
 import static org.apache.flink.agents.runtime.actionstate.ActionStateTestUtils.createKeyEncoder;
 import static org.apache.kafka.clients.consumer.internals.AutoOffsetResetStrategy.EARLIEST;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -108,6 +112,10 @@ public class KafkaActionStateStoreRecoveryTest {
     }
 
     private static AgentPlan plan() throws Exception {
+        return plan(REUSE_MODE.getDefaultValue());
+    }
+
+    private static AgentPlan plan(ActionStateReuseMode reuseMode) throws Exception {
         Action action =
                 new Action(
                         "durableCall",
@@ -120,6 +128,7 @@ public class KafkaActionStateStoreRecoveryTest {
         actions.put(action.getName(), action);
         AgentConfiguration config = new AgentConfiguration();
         config.set(AgentExecutionOptions.PARALLEL_EXECUTION_ENABLED, false);
+        config.set(REUSE_MODE, reuseMode);
         return new AgentPlan(actions, new HashMap<>(), config);
     }
 
@@ -302,6 +311,82 @@ public class KafkaActionStateStoreRecoveryTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(ActionStateReuseMode.class)
+    void restoreFollowsReuseModeWhenTheDurableResultWasDeleted(ActionStateReuseMode mode)
+            throws Exception {
+        MockProducer<String, ActionState> producer =
+                new MockProducer<>(
+                        true,
+                        new ActionStateKeyPartitioner(),
+                        new StringSerializer(),
+                        new ActionStateKafkaSeder());
+        EXTERNAL_CALLS.set(0);
+        AgentPlan agentPlan = plan(mode);
+        OperatorSubtaskState checkpoint;
+
+        // The action saves its durable result after the checkpoint, then fails.
+        try (KafkaActionStateStore store =
+                        new KafkaActionStateStore(
+                                new HashMap<>(),
+                                new AgentConfiguration(),
+                                producer,
+                                consumerWithLiveEndOffsets(producer),
+                                TOPIC,
+                                createKeyEncoder(MAX_PARALLELISM));
+                KeyedOneInputStreamOperatorTestHarness<Long, Long, Object> harness =
+                        kafkaHarness(agentPlan, store)) {
+            harness.open();
+            harness.processElement(new StreamRecord<>(7L));
+            checkpoint = harness.snapshot(1L, 1L);
+            ActionExecutionOperator<Long, Object> operator =
+                    (ActionExecutionOperator<Long, Object>) harness.getOperator();
+            FAIL_AFTER_DURABLE_CALL.set(true);
+            assertThatThrownBy(operator::waitInFlightEventsFinished)
+                    .hasRootCauseMessage("action failed after persisting its durable result");
+        } finally {
+            FAIL_AFTER_DURABLE_CALL.set(false);
+        }
+        assertThat(EXTERNAL_CALLS.get()).isEqualTo(1);
+
+        // Retention has since deleted every record the checkpoint needs.
+        try (KafkaActionStateStore store =
+                        new KafkaActionStateStore(
+                                new HashMap<>(),
+                                new AgentConfiguration(),
+                                new MockProducer<>(
+                                        true,
+                                        new ActionStateKeyPartitioner(),
+                                        new StringSerializer(),
+                                        new ActionStateKafkaSeder()),
+                                deletedRecordsConsumer(producer.history().size()),
+                                TOPIC,
+                                createKeyEncoder(MAX_PARALLELISM));
+                KeyedOneInputStreamOperatorTestHarness<Long, Long, Object> restored =
+                        kafkaHarness(agentPlan, store)) {
+            if (mode == ActionStateReuseMode.STRICT) {
+                assertThatThrownBy(() -> restored.initializeState(checkpoint))
+                        .hasStackTraceContaining("action-state-store.reuse-mode is STRICT")
+                        .rootCause()
+                        .isInstanceOf(ActionStateReuseException.class);
+                assertThat(EXTERNAL_CALLS.get()).isEqualTo(1);
+                return;
+            }
+            restored.initializeState(checkpoint);
+            restored.open();
+            ActionExecutionOperator<Long, Object> operator =
+                    (ActionExecutionOperator<Long, Object>) restored.getOperator();
+            operator.waitInFlightEventsFinished();
+
+            assertThat(restored.getOutput())
+                    .singleElement()
+                    .isInstanceOfSatisfying(
+                            StreamRecord.class,
+                            record -> assertThat(record.getValue()).isEqualTo(70L));
+            assertThat(EXTERNAL_CALLS.get()).isEqualTo(2);
+        }
+    }
+
     private static KeyedOneInputStreamOperatorTestHarness<Long, Long, Object> kafkaHarness(
             AgentPlan agentPlan, KafkaActionStateStore store) throws Exception {
         return new KeyedOneInputStreamOperatorTestHarness<>(
@@ -334,6 +419,16 @@ public class KafkaActionStateStoreRecoveryTest {
                 return result;
             }
         };
+    }
+
+    /** A consumer whose retained range starts at its end offset, as after retention deletes all. */
+    private static MockConsumer<String, ActionState> deletedRecordsConsumer(long endOffset) {
+        TopicPartition partition = new TopicPartition(TOPIC, 0);
+        MockConsumer<String, ActionState> consumer = new MockConsumer<>(EARLIEST.name());
+        consumer.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, null, null, null)));
+        consumer.updateBeginningOffsets(Map.of(partition, endOffset));
+        consumer.updateEndOffsets(Map.of(partition, endOffset));
+        return consumer;
     }
 
     private static MockConsumer<String, ActionState> recoveryConsumer(
