@@ -34,8 +34,10 @@ import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.RecordDeserializationException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
@@ -1031,6 +1033,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Cannot rebuild Kafka action state for test-action-state-0: requested offset 4 is outside the available range [5, 10]");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1050,6 +1053,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Cannot rebuild Kafka action state for test-action-state-0: requested offset 11 is outside the available range [0, 10]");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1066,6 +1070,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Kafka action-state topic test-action-state has ID test-topic-id:test-action-state, but the recovery marker expects old-topic-id; the topic may have been recreated");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1082,6 +1087,37 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Unsupported Kafka action-state recovery marker schema 99, expected 1");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
+    }
+
+    @Test
+    void testRebuildStateRejectsUnsupportedMarkerClass() {
+        RuntimeException error =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> actionStateStore.rebuildState(List.of("not-a-kafka-marker")));
+
+        assertThat(error)
+                .hasRootCauseMessage(
+                        "Unsupported Kafka action-state recovery marker: java.lang.String");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
+    }
+
+    @Test
+    void testRebuildStateRejectsMarkerForAnotherTopic() {
+        KafkaActionStateRecoveryMarker marker =
+                new KafkaActionStateRecoveryMarker(
+                        "other-topic", "test-topic-id:" + TEST_TOPIC, Map.of(0, 0L, 1, 0L));
+
+        RuntimeException error =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> actionStateStore.rebuildState(List.of(marker)));
+
+        assertThat(error)
+                .hasRootCauseMessage(
+                        "Kafka action-state recovery marker references topic other-topic, but the configured topic is test-action-state");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1098,6 +1134,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Cannot restore from a mixture of versioned and legacy Kafka recovery markers");
+        assertThat(error).isNotInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1110,6 +1147,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Kafka action-state recovery marker contains partitions [0], but topic test-action-state currently has partitions [0, 1]");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1192,6 +1230,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Kafka action-state topic test-action-state changed while the job was running; expected ID test-topic-id:test-action-state and partitions [0, 1] but found ID test-topic-id:test-action-state and partitions [0, 1, 2]");
+        assertThat(error).isNotInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1217,6 +1256,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Cannot restore Kafka action state for test-action-state-0 from offset 4 because the committed cleanup boundary is 5");
+        assertThat(error).isInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1239,6 +1279,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Checkpoint-aligned cleanup requires versioned Kafka recovery markers");
+        assertThat(error).isNotInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1261,6 +1302,7 @@ public class KafkaActionStateStoreTest {
         assertThat(error)
                 .hasRootCauseMessage(
                         "Cannot initialize Kafka action state without a recovery marker because cleanup boundary {0=5, 1=0} is committed");
+        assertThat(error).isNotInstanceOf(ActionStateReuseException.class);
     }
 
     @Test
@@ -1494,7 +1536,10 @@ public class KafkaActionStateStoreTest {
                         RuntimeException.class,
                         () -> actionStateStore.rebuildState(recoveryMarkers));
 
-        assertThat(failure.getCause())
+        assertThat(failure)
+                .isInstanceOf(ActionStateReuseException.class)
+                .cause()
+                .cause()
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Invalid event UUID");
     }
@@ -1522,9 +1567,99 @@ public class KafkaActionStateStoreTest {
                         RuntimeException.class,
                         () -> actionStateStore.rebuildState(recoveryMarkers));
 
-        assertThat(failure.getCause())
+        assertThat(failure)
+                .isInstanceOf(ActionStateReuseException.class)
+                .cause()
+                .cause()
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Invalid key-group");
+    }
+
+    /**
+     * A record that can't be read discards what was already rebuilt, so a restore that continues
+     * starts from an empty cache and a marker at the current end offsets.
+     */
+    @Test
+    void testRebuildStateDiscardsRebuiltStateWhenARecordCannotBeRead() throws Exception {
+        String valid = generateKey("A", 1L, testAction, testEvent, MAX_PARALLELISM);
+        String unparseableGroupKey = "not-a-number" + valid.substring(valid.indexOf('_'));
+        mockConsumer.addRecord(new ConsumerRecord<>(TEST_TOPIC, 0, 0L, valid, testActionState));
+        mockConsumer.addRecord(
+                new ConsumerRecord<>(TEST_TOPIC, 0, 1L, unparseableGroupKey, testActionState));
+        mockConsumer.updateEndOffsets(
+                Map.of(
+                        new TopicPartition(TEST_TOPIC, 0),
+                        2L,
+                        new TopicPartition(TEST_TOPIC, 1),
+                        0L));
+
+        RuntimeException failure =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> actionStateStore.rebuildState(List.of(Map.of(0, 0L, 1, 0L))));
+
+        assertThat(failure)
+                .isInstanceOf(ActionStateReuseException.class)
+                .hasMessage("Failed to rebuild state from Kafka");
+        assertThat(failure.getCause())
+                .hasMessage(
+                        "Cannot read the key of the Kafka action-state record at test-action-state-0 offset 1");
+        assertThat(actionStates).isEmpty();
+        assertThat(
+                        ((KafkaActionStateRecoveryMarker) actionStateStore.getRecoveryMarker())
+                                .getOffsets())
+                .isEqualTo(Map.of(0, 2L, 1, 0L));
+    }
+
+    @Test
+    void testRebuildStateReportsUndeserializableRecordAsReuseFailure() {
+        mockConsumer.updateEndOffsets(
+                Map.of(
+                        new TopicPartition(TEST_TOPIC, 0),
+                        1L,
+                        new TopicPartition(TEST_TOPIC, 1),
+                        0L));
+        RuntimeException deserializerFailure =
+                new RuntimeException("Failed to deserialize ActionState");
+        mockConsumer.setPollException(
+                new RecordDeserializationException(
+                        new TopicPartition(TEST_TOPIC, 0),
+                        0L,
+                        "Error deserializing VALUE",
+                        deserializerFailure));
+
+        RuntimeException failure =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> actionStateStore.rebuildState(List.of(Map.of(0, 0L, 1, 0L))));
+
+        assertThat(failure)
+                .isInstanceOf(ActionStateReuseException.class)
+                .hasRootCause(deserializerFailure);
+        assertThat(failure.getCause())
+                .hasMessage(
+                        "Cannot read the Kafka action-state record at test-action-state-0 offset 0");
+    }
+
+    /** A fetch failure doesn't show whether the records are usable, so it isn't a reuse failure. */
+    @Test
+    void testRebuildStateDoesNotReportFetchFailureAsReuseFailure() {
+        mockConsumer.updateEndOffsets(
+                Map.of(
+                        new TopicPartition(TEST_TOPIC, 0),
+                        1L,
+                        new TopicPartition(TEST_TOPIC, 1),
+                        0L));
+        mockConsumer.setPollException(new KafkaException("fetch failed"));
+
+        RuntimeException failure =
+                assertThrows(
+                        RuntimeException.class,
+                        () -> actionStateStore.rebuildState(List.of(Map.of(0, 0L, 1, 0L))));
+
+        assertThat(failure)
+                .isNotInstanceOf(ActionStateReuseException.class)
+                .hasRootCauseMessage("fetch failed");
     }
 
     private KafkaActionStateStore cleanupAwareStore(

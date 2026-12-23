@@ -241,13 +241,12 @@ public final class KafkaActionStateCleanupCoordinator implements AutoCloseable {
         boundary.forEach(
                 (partition, committedOffset) -> {
                     long requestedOffset = recoveryOffsets.get(partition);
-                    Preconditions.checkState(
-                            requestedOffset >= committedOffset,
-                            "Cannot restore Kafka action state for %s-%s from offset %s because the committed cleanup boundary is %s",
-                            topic,
-                            partition,
-                            requestedOffset,
-                            committedOffset);
+                    if (requestedOffset < committedOffset) {
+                        throw new ActionStateReuseException(
+                                String.format(
+                                        "Cannot restore Kafka action state for %s-%s from offset %s because the committed cleanup boundary is %s",
+                                        topic, partition, requestedOffset, committedOffset));
+                    }
                 });
     }
 

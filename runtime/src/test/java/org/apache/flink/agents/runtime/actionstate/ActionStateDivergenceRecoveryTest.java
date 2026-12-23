@@ -513,9 +513,9 @@ public class ActionStateDivergenceRecoveryTest {
                         // Use the production Fluss record-replay loop; only scanner IO is replaced.
                         var method =
                                 FlussActionStateStore.class.getDeclaredMethod(
-                                        "replayRecords", Iterable.class, long.class);
+                                        "replayRecords", int.class, Iterable.class, long.class);
                         method.setAccessible(true);
-                        method.invoke(this, records, (long) log.size());
+                        method.invoke(this, 0, records, (long) log.size());
                     } catch (ReflectiveOperationException e) {
                         throw new RuntimeException(e);
                     }

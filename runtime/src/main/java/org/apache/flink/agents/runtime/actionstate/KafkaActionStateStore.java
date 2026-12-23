@@ -41,6 +41,7 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.RecordDeserializationException;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.apache.kafka.common.serialization.StringDeserializer;
@@ -305,10 +306,8 @@ public class KafkaActionStateStore implements ActionStateStore {
             Map<TopicPartition, Long> lastPositions = consumerPositions(replayEndOffsets);
             long lastProgressNanos = System.nanoTime();
             while (!hasReachedReplayEnd(lastPositions, replayEndOffsets)) {
-                ConsumerRecords<String, ActionState> records = consumer.poll(CONSUMER_POLL_TIMEOUT);
+                ConsumerRecords<String, ActionState> records = pollReplayRecords();
 
-                // Deserialization failures throw from poll() itself and are handled by the
-                // outer catch, so records here are always fully deserialized.
                 for (ConsumerRecord<String, ActionState> record : records) {
                     TopicPartition recordPartition =
                             new TopicPartition(record.topic(), record.partition());
@@ -316,7 +315,7 @@ public class KafkaActionStateStore implements ActionStateStore {
                     if (replayEndOffset == null || record.offset() >= replayEndOffset) {
                         continue;
                     }
-                    if (!keyEncoder.isKeyRetained(ownershipFilter, record.key())) {
+                    if (!isRecordKeyRetained(record)) {
                         continue;
                     }
                     if (record.value() == null) {
@@ -347,7 +346,40 @@ public class KafkaActionStateStore implements ActionStateStore {
             loadVerifiedTopicMetadata();
             LOG.info("Completed rebuilding state, recovered {} states", actionStates.size());
         } catch (Exception e) {
+            if (ExceptionUtils.findThrowable(e, ActionStateReuseException.class).isPresent()) {
+                actionStates.clear();
+                latestStateOffsets.clear();
+                throw new ActionStateReuseException("Failed to rebuild state from Kafka", e);
+            }
             throw new RuntimeException("Failed to rebuild state from Kafka", e);
+        }
+    }
+
+    /**
+     * Polls the next replay batch. The deserializer runs inside {@code poll()}, so a record this
+     * build can't read surfaces here rather than in the replay loop.
+     */
+    private ConsumerRecords<String, ActionState> pollReplayRecords() {
+        try {
+            return consumer.poll(CONSUMER_POLL_TIMEOUT);
+        } catch (RecordDeserializationException e) {
+            throw new ActionStateReuseException(
+                    String.format(
+                            "Cannot read the Kafka action-state record at %s offset %d",
+                            e.topicPartition(), e.offset()),
+                    e);
+        }
+    }
+
+    private boolean isRecordKeyRetained(ConsumerRecord<String, ActionState> record) {
+        try {
+            return keyEncoder.isKeyRetained(ownershipFilter, record.key());
+        } catch (RuntimeException e) {
+            throw new ActionStateReuseException(
+                    String.format(
+                            "Cannot read the key of the Kafka action-state record at %s-%d offset %d",
+                            record.topic(), record.partition(), record.offset()),
+                    e);
         }
     }
 
@@ -374,7 +406,7 @@ public class KafkaActionStateStore implements ActionStateStore {
                 offsets = readLegacyOffsets((Map<?, ?>) marker);
                 validatePartitionSet(offsets.keySet(), topicMetadata.getPartitions());
             } else {
-                throw new IllegalArgumentException(
+                throw new ActionStateReuseException(
                         "Unsupported Kafka action-state recovery marker: "
                                 + marker.getClass().getName());
             }
@@ -397,20 +429,20 @@ public class KafkaActionStateStore implements ActionStateStore {
     private void validateVersionedMarker(
             KafkaActionStateRecoveryMarker marker, KafkaTopicMetadata topicMetadata) {
         if (marker.getSchemaVersion() != KafkaActionStateRecoveryMarker.CURRENT_SCHEMA_VERSION) {
-            throw new IllegalArgumentException(
+            throw new ActionStateReuseException(
                     String.format(
                             "Unsupported Kafka action-state recovery marker schema %d, expected %d",
                             marker.getSchemaVersion(),
                             KafkaActionStateRecoveryMarker.CURRENT_SCHEMA_VERSION));
         }
         if (!topic.equals(marker.getTopic())) {
-            throw new IllegalStateException(
+            throw new ActionStateReuseException(
                     String.format(
                             "Kafka action-state recovery marker references topic %s, but the configured topic is %s",
                             marker.getTopic(), topic));
         }
         if (!topicMetadata.getTopicId().equals(marker.getTopicId())) {
-            throw new IllegalStateException(
+            throw new ActionStateReuseException(
                     String.format(
                             "Kafka action-state topic %s has ID %s, but the recovery marker expects %s; the topic may have been recreated",
                             topic, topicMetadata.getTopicId(), marker.getTopicId()));
@@ -438,7 +470,7 @@ public class KafkaActionStateStore implements ActionStateStore {
 
     private void validatePartitionSet(Set<Integer> markerPartitions, Set<Integer> topicPartitions) {
         if (!markerPartitions.equals(topicPartitions)) {
-            throw new IllegalStateException(
+            throw new ActionStateReuseException(
                     String.format(
                             "Kafka action-state recovery marker contains partitions %s, but topic %s currently has partitions %s",
                             markerPartitions, topic, topicPartitions));
@@ -461,7 +493,7 @@ public class KafkaActionStateStore implements ActionStateStore {
                                         topicPartition));
                     }
                     if (requestedOffset < beginningOffset || requestedOffset > endOffset) {
-                        throw new IllegalStateException(
+                        throw new ActionStateReuseException(
                                 String.format(
                                         "Cannot rebuild Kafka action state for %s: requested offset %d is outside the available range [%d, %d]",
                                         topicPartition,
